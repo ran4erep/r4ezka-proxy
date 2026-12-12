@@ -15,8 +15,8 @@
  * Проксируется ТОЛЬКО основной домен зеркала. Видео-стримы (CDN, static.hdrezka.ac и т.п.)
  * НЕ идут через прокси — скоро напрямую с CDN, что критично для Vercel (лимиты на размер ответа).
  *
- * Защита от открытого прокси: whitelist доменов (по умолчанию любые *rezka*/*hdrezka*,
- * *kinopub*, *rezkery*; расширяется переменной окружения ALLOWED_HOSTS).
+ * Защита от открытого прокси: whitelist доменов (по умолчанию любые rezka/hdrezka,
+ * kinopub, rezkery; расширяется переменной окружения ALLOWED_HOSTS).
  */
 
 const { Readable } = require('stream');
@@ -67,22 +67,24 @@ async function readBody(req) {
 module.exports = async function handler(req, res) {
   try {
     const reqUrl = new URL(req.url, 'http://localhost');
-    const parts = reqUrl.pathname.split('/').filter(Boolean); // ['r', host, ...rest]
 
-    if (parts[0] !== 'r' || parts.length < 2) {
+    // /r/{host}/{path} — host без слэшей, path сохраняет завершающий слэш
+    const match = /^\/r\/([A-Za-z0-9.-]+)(\/[\s\S]*)?$/.exec(reqUrl.pathname);
+    if (!match) {
       res.statusCode = 404;
       res.setHeader('content-type', 'text/plain; charset=utf-8');
       return res.end('Not found');
     }
 
-    const mirrorHost = parts[1].toLowerCase();
+    const mirrorHost = match[1].toLowerCase();
     if (!isAllowedHost(mirrorHost)) {
       res.statusCode = 403;
       res.setHeader('content-type', 'text/plain; charset=utf-8');
       return res.end('Forbidden');
     }
 
-    const upstreamPath = '/' + parts.slice(2).join('/') + reqUrl.search;
+    const restPath = match[2] || '';
+    const upstreamPath = restPath + reqUrl.search;
     const upstreamUrl = `https://${mirrorHost}${upstreamPath}`;
 
     const method = (req.method || 'GET').toUpperCase();
@@ -167,8 +169,9 @@ module.exports = async function handler(req, res) {
 
     res.writeHead(status, outHeaders);
 
-    if (upstreamResp.body) {
-      await pipeline(Readable.fromWeb(upstreamResp.body), res);
+    const upstreamBody = upstreamResp.body;
+    if (upstreamBody && typeof upstreamBody.getReader === 'function') {
+      await pipeline(Readable.fromWeb(upstreamBody), res);
     } else {
       res.end();
     }
