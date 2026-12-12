@@ -19,8 +19,7 @@
  * kinopub, rezkery; расширяется переменной окружения ALLOWED_HOSTS).
  */
 
-const { Readable } = require('stream');
-const { pipeline } = require('stream/promises');
+const REQ_TIMEOUT_MS = 25000; // поведение Vercel: 30s, оставляем запас
 
 const HOST_PATTERNS = [
   /rezka/i,
@@ -126,12 +125,20 @@ module.exports = async function handler(req, res) {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
     }
 
-    const upstreamResp = await fetch(upstreamUrl, {
-      method,
-      headers,
-      body,
-      redirect: 'manual'
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQ_TIMEOUT_MS);
+    let upstreamResp;
+    try {
+      upstreamResp = await fetch(upstreamUrl, {
+        method,
+        headers,
+        body,
+        redirect: 'manual',
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     const status = upstreamResp.status;
     const outHeaders = {};
@@ -171,10 +178,23 @@ module.exports = async function handler(req, res) {
 
     const upstreamBody = upstreamResp.body;
     if (upstreamBody && typeof upstreamBody.getReader === 'function') {
-      await pipeline(Readable.fromWeb(upstreamBody), res);
-    } else {
-      res.end();
+      // Явное чтение Web ReadableStream: работает на всех Node >= 16.5,
+      // включая рантайм Vercel (pipeline + Readable.fromWeb там ненадёжен).
+      const reader = upstreamBody.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            res.write(Buffer.from(value));
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
     }
+
+    await new Promise((resolve) => res.end(resolve));
   } catch (err) {
     console.error('proxy error:', err);
     if (!res.headersSent) {
